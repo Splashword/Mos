@@ -169,7 +169,8 @@ class ScrollCore: ScrollActionPort {
                 y: smoothedY,
                 x: smoothedX,
                 speed: speed,
-                amplification: ScrollCore.shared.dashAmplification
+                amplification: ScrollCore.shared.dashAmplification,
+                lineCompat: ScrollUtils.shared.isCloudStreamingTarget(targetRunningApplication)
             ).tryStart()
         }
 

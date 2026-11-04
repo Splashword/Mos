@@ -50,8 +50,17 @@ class ScrollUtils {
         // 如果目标 PID 变化, 则重新获取一次窗口 BID
         if lastEventTargetPID != currEventTargetPID {
             cachedRunningApplication = NSRunningApplication.init(processIdentifier: pid)
+            cachedIsCloudStreamingTarget = CloudStreamingApplication.matches(bundleIdentifier: cachedRunningApplication?.bundleIdentifier)
         }
         return cachedRunningApplication
+    }
+
+    // 最近一次 getRunningApplication 解析出的目标是否为云游戏/串流客户端 (随 PID 变化刷新, 热路径零字符串比较)
+    private var cachedIsCloudStreamingTarget = false
+    func isCloudStreamingTarget(_ runningApplication: NSRunningApplication?) -> Bool {
+        guard let app = runningApplication else { return false }
+        if app === cachedRunningApplication { return cachedIsCloudStreamingTarget }
+        return CloudStreamingApplication.matches(bundleIdentifier: app.bundleIdentifier)
     }
     
     // 判断目标是否为 Chrome

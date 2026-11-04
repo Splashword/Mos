@@ -45,8 +45,11 @@ class ScrollPoster {
     private struct ConfigSnapshot {
         var simTrackpadEnabled: Bool
         var deadZone: Double
+        // 云游戏/串流客户端兼容: 按整行投递 (见 ScrollLineCompat.swift)
+        var lineCompat: Bool
     }
-    private var config = ConfigSnapshot(simTrackpadEnabled: false, deadZone: 1.0)
+    private var config = ConfigSnapshot(simTrackpadEnabled: false, deadZone: 1.0, lineCompat: false)
+    private var lineAccumulator = ScrollLineDeltaAccumulator()
     // CVDisplayLink 恢复机制
     private var keeper: Timer?
     private var lastCallbackTime: CFTimeInterval = 0.0
@@ -67,14 +70,22 @@ class ScrollPoster {
 
 // MARK: - 滚动数据更新控制
 extension ScrollPoster {
-    func update(event: CGEvent, duration: Double, y: Double, x: Double, speed: Double, amplification: Double = 1) -> Self {
+    func update(event: CGEvent, duration: Double, y: Double, x: Double, speed: Double, amplification: Double = 1, lineCompat: Bool = false) -> Self {
         guard dispatchContext.capture(event: event) else {
             return self
         }
         os_unfair_lock_lock(&stateLock)
         defer { os_unfair_lock_unlock(&stateLock) }
         // 捕获本次手势的配置快照 (主线程读 Options/ScrollCore, CVDisplayLink 线程只读)
-        captureConfigSnapshotLocked()
+        captureConfigSnapshotLocked(lineCompat: lineCompat)
+        if lineCompat {
+            // 以本次物理输入校准 像素->行 比例: 一格输出 lines * speed * amplification 行
+            if y != 0.0 {
+                lineAccumulator.calibrate(pixels: y, lines: event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+            } else if x != 0.0 {
+                lineAccumulator.calibrate(pixels: x, lines: event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
+            }
+        }
         // 更新滚动配置
         self.duration = duration
         // 更新滚动数据
@@ -142,15 +153,20 @@ extension ScrollPoster {
     }
 
 #if DEBUG
-    func captureConfigSnapshotForTests() {
+    func captureConfigSnapshotForTests(lineCompat: Bool = false) {
         os_unfair_lock_lock(&stateLock)
-        captureConfigSnapshotLocked()
+        captureConfigSnapshotLocked(lineCompat: lineCompat)
         os_unfair_lock_unlock(&stateLock)
     }
     var configSnapshotForTests: (simTrackpadEnabled: Bool, deadZone: Double) {
         os_unfair_lock_lock(&stateLock)
         defer { os_unfair_lock_unlock(&stateLock) }
         return (config.simTrackpadEnabled, config.deadZone)
+    }
+    var lineCompatSnapshotForTests: Bool {
+        os_unfair_lock_lock(&stateLock)
+        defer { os_unfair_lock_unlock(&stateLock) }
+        return config.lineCompat
     }
 
     func recordSkippedSyntheticEvent() {
@@ -168,6 +184,7 @@ extension ScrollPoster {
         current = ( y: 0.0, x: 0.0 )
         delta = ( y: 0.0, x: 0.0 )
         buffer = ( y: 0.0, x: 0.0 )
+        lineAccumulator.reset()
         // 重置插值器
         filter.reset()
         ScrollPhase.shared.reset()
@@ -454,6 +471,9 @@ private extension ScrollPoster {
         let outputMagnitude = max(abs(shiftedValue.y), abs(shiftedValue.x))
         if outputMagnitude > deadZone {
             _ = post(shiftedValue)
+        } else if config.lineCompat && outputMagnitude > 0 {
+            // 整行模式下尾段小帧也要计入累加器, 否则每格的总行数会被死区吃掉; 未满一行不会投递
+            _ = post(shiftedValue)
         }
 
         if let scheduled = momentumEndScheduledTime, momentumActive {
@@ -481,16 +501,23 @@ private extension ScrollPoster {
     }
 
     /// 主线程读取当前 (全局 / 例外应用) 配置存入快照。调用方须持有 stateLock。
-    func captureConfigSnapshotLocked() {
+    func captureConfigSnapshotLocked(lineCompat: Bool = false) {
         let simTrackpad: Bool
-        if let application = ScrollCore.shared.application, !application.inherit {
+        if lineCompat {
+            // 串流客户端不理解触控板阶段, 整行模式下强制关闭模拟触控板
+            simTrackpad = false
+        } else if let application = ScrollCore.shared.application, !application.inherit {
             simTrackpad = application.scroll.smoothSimTrackpad
         } else {
             simTrackpad = Options.shared.scroll.smoothSimTrackpad
         }
+        if config.lineCompat != lineCompat {
+            lineAccumulator.reset()
+        }
         config = ConfigSnapshot(
             simTrackpadEnabled: simTrackpad,
-            deadZone: Options.shared.scroll.deadZone
+            deadZone: Options.shared.scroll.deadZone,
+            lineCompat: lineCompat
         )
     }
 
@@ -508,6 +535,9 @@ private extension ScrollPoster {
 
     @discardableResult
     func post(_ snapshot: ScrollDispatchContext.PostingSnapshot, _ v: (y: Double, x: Double), phaseOverride: (scroll: Double, momentum: Double)? = nil, fallbackToCurrentPhase: Bool = true) -> Bool {
+        if config.lineCompat {
+            return postWholeLines(snapshot, v)
+        }
         if let override = phaseOverride {
             snapshot.event.setDoubleValueField(.scrollWheelEventScrollPhase, value: override.scroll)
             snapshot.event.setDoubleValueField(.scrollWheelEventMomentumPhase, value: override.momentum)
@@ -525,6 +555,32 @@ private extension ScrollPoster {
         // 通过 CGEventPostToPid 直投目标进程:
         // 不依赖 proxy (消除崩溃), 不经过 tap 链重新路由 (动量不跟随光标)
         // ref: @shichangone MR: https://github.com/Caldis/Mos/pull/523, issue #868
+        dispatchContext.enqueue(snapshot)
+        ScrollPhase.shared.didDeliverFrame()
+        return true
+    }
+
+    /// 云游戏/串流客户端兼容投递: 只在累计满整行时投递, 行/定点/像素三个字段保持一致,
+    /// 并标记为普通 (非连续) 滚轮事件. 未满一行的帧 (含阶段补发的零增量帧) 不投递,
+    /// 避免模板残留的整格行值被客户端重复计数.
+    func postWholeLines(_ snapshot: ScrollDispatchContext.PostingSnapshot, _ v: (y: Double, x: Double)) -> Bool {
+        let lines = lineAccumulator.consume(v)
+        guard lines.y != 0 || lines.x != 0 else {
+            ScrollPhase.shared.didDeliverFrame()
+            return false
+        }
+        let pixelsPerLine = lineAccumulator.pixelsPerLine
+        let event = snapshot.event
+        event.setDoubleValueField(.scrollWheelEventScrollPhase, value: 0.0)
+        event.setDoubleValueField(.scrollWheelEventMomentumPhase, value: 0.0)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: lines.y)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: lines.x)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(lines.y))
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(lines.x))
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(lines.y) * pixelsPerLine)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: Double(lines.x) * pixelsPerLine)
+        event.setDoubleValueField(.scrollWheelEventIsContinuous, value: 0.0)
+        ScrollUtils.shared.markSyntheticSmoothEvent(event)
         dispatchContext.enqueue(snapshot)
         ScrollPhase.shared.didDeliverFrame()
         return true

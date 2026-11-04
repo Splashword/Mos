@@ -1,0 +1,96 @@
+name: macOS Build
+
+# Compile Mos on a GitHub-hosted Mac, run the unit tests, and publish an
+# ad-hoc signed "Mos Debug.app" as a downloadable artifact.
+#
+# The Debug app uses its own bundle id (com.caldis.Mos.debug), so it does not
+# overwrite an installed Mos. Quit the regular Mos before testing it, otherwise
+# both apps smooth the same scroll events.
+
+on:
+  push:
+    paths:
+      - ".github/workflows/macos-build.yml"
+      - "Mos/**"
+      - "MosTests/**"
+      - "Mos.xcodeproj/**"
+  pull_request:
+    paths:
+      - ".github/workflows/macos-build.yml"
+      - "Mos/**"
+      - "MosTests/**"
+      - "Mos.xcodeproj/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Build Debug app (ad-hoc signed)
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild \
+            -scheme Debug \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            build | tee build/xcodebuild-build.log | grep -E "error:|warning: .*ScrollLineCompat|BUILD (SUCCEEDED|FAILED)" || true
+          test -d "build/DerivedData/Build/Products/Debug/Mos Debug.app"
+
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -scheme Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            test | tee build/xcodebuild-test.log | grep -E "error:|Test Case .* failed|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)"
+
+      - name: Package app
+        if: always()
+        run: |
+          APP="build/DerivedData/Build/Products/Debug/Mos Debug.app"
+          if [ -d "$APP" ]; then
+            ditto -c -k --keepParent "$APP" "build/Mos-Debug-${GITHUB_SHA::7}.zip"
+          fi
+
+      - name: Upload app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mos-Debug-${{ github.sha }}
+          path: build/Mos-Debug-*.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-logs-${{ github.sha }}
+          path: build/xcodebuild-*.log
+          retention-days: 7

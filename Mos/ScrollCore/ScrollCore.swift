@@ -200,15 +200,20 @@ class ScrollCore: ScrollActionPort {
         let shouldSmoothAny = (smoothedY != 0.0) || (smoothedX != 0.0)
 
         if shouldSmoothAny {
+            let lineCompat = ScrollUtils.shared.isCloudStreamingTarget(targetRunningApplication)
+            // 整行兼容应用默认 1:1 (不沿用网页浏览的全局倍速), 除非用户专门为该应用关闭继承并自定义速度
+            let hasCustomAppSpeed = (ScrollCore.shared.application?.inherit == false)
+            let effectiveSpeed = (lineCompat && !hasCustomAppSpeed) ? 1.0 : speed
             ScrollPoster.shared.update(
                 event: event,
                 duration: duration,
                 y: smoothedY,
                 x: smoothedX,
-                speed: speed,
+                speed: effectiveSpeed,
                 amplification: ScrollCore.shared.dashAmplification,
                 route: adapterSink.map { .adapter($0) } ?? .process,
-                targetPID: targetRunningApplication?.processIdentifier
+                targetPID: targetRunningApplication?.processIdentifier,
+                lineCompat: lineCompat
             ).tryStart()
         }
 

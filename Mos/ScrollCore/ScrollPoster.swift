@@ -79,8 +79,11 @@ class ScrollPoster {
         var trackpadSender: Int64?
         var deadZone: Double
         var normalizesTiming = false
+        // 整行兼容模式 (见 ScrollLineCompat.swift)
+        var lineCompat = false
     }
     private var config = ConfigSnapshot(simTrackpadEnabled: false, deadZone: 1.0)
+    private var lineAccumulator = ScrollLineDeltaAccumulator()
     // 主线程访问, 无需锁
     var isAvailable: Bool {
         if clock.isAvailable { return true }
@@ -91,7 +94,7 @@ class ScrollPoster {
 // MARK: - 滚动数据更新控制
 extension ScrollPoster {
     func update(event: CGEvent, duration: Double, y: Double, x: Double, speed: Double, amplification: Double = 1,
-                route: ScrollDispatchContext.Route = .process, targetPID: pid_t? = nil) -> Self {
+                route: ScrollDispatchContext.Route = .process, targetPID: pid_t? = nil, lineCompat: Bool = false) -> Self {
         guard dispatchContext.capture(event: event, route: route, targetPID: targetPID) else {
             return self
         }
@@ -106,23 +109,40 @@ extension ScrollPoster {
         inputRevision &+= 1
         frameStopScheduled = !clockSessionActive
         // 捕获本次手势的配置快照 (主线程读 Options/ScrollCore, 帧时钟线程只读)
-        captureConfigSnapshotLocked()
+        captureConfigSnapshotLocked(lineCompat: lineCompat)
+        let effectiveY: Double
+        let effectiveX: Double
+        if lineCompat {
+            let rawLinesY = ScrollLineDeltaAccumulator.signedLines(
+                forValue: y,
+                rawDelta: event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+            )
+            let rawLinesX = ScrollLineDeltaAccumulator.signedLines(
+                forValue: x,
+                rawDelta: event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
+            )
+            effectiveY = rawLinesY * ScrollLineDeltaAccumulator.internalUnitsPerLine
+            effectiveX = rawLinesX * ScrollLineDeltaAccumulator.internalUnitsPerLine
+        } else {
+            effectiveY = y
+            effectiveX = x
+        }
         // 更新滚动配置
         self.duration = duration
         // 更新滚动数据
-        if y*delta.y > 0 {
-            buffer.y += y * speed * amplification
+        if effectiveY * delta.y > 0 {
+            buffer.y += effectiveY * speed * amplification
         } else {
-            buffer.y = y * speed * amplification
+            buffer.y = effectiveY * speed * amplification
             current.y = 0.0
         }
-        if x*delta.x > 0 {
-            buffer.x += x * speed * amplification
+        if effectiveX * delta.x > 0 {
+            buffer.x += effectiveX * speed * amplification
         } else {
-            buffer.x = x * speed * amplification
+            buffer.x = effectiveX * speed * amplification
             current.x = 0.0
         }
-        delta = (y: y, x: x)
+        delta = (y: effectiveY, x: effectiveX)
         let now = CFAbsoluteTimeGetCurrent()
         let interval = lastManualEventTime > 0.0 ? now - lastManualEventTime : nil
         let separatedByTime = interval == nil ? true : interval! >= manualSeparationThreshold
@@ -181,15 +201,20 @@ extension ScrollPoster {
     }
 
 #if DEBUG
-    func captureConfigSnapshotForTests() {
+    func captureConfigSnapshotForTests(lineCompat: Bool = false) {
         os_unfair_lock_lock(&stateLock)
-        captureConfigSnapshotLocked()
+        captureConfigSnapshotLocked(lineCompat: lineCompat)
         os_unfair_lock_unlock(&stateLock)
     }
     var configSnapshotForTests: (simTrackpadEnabled: Bool, deadZone: Double, normalizesTiming: Bool) {
         os_unfair_lock_lock(&stateLock)
         defer { os_unfair_lock_unlock(&stateLock) }
         return (config.simTrackpadEnabled, config.deadZone, config.normalizesTiming)
+    }
+    var lineCompatSnapshotForTests: Bool {
+        os_unfair_lock_lock(&stateLock)
+        defer { os_unfair_lock_unlock(&stateLock) }
+        return config.lineCompat
     }
 
     var frameClockKindForTests: ScrollFrameClockKind { clock.kind }
@@ -211,6 +236,7 @@ extension ScrollPoster {
         delta = ( y: 0.0, x: 0.0 )
         buffer = ( y: 0.0, x: 0.0 )
         pointAccumulator = ScrollPointAccumulator()
+        lineAccumulator.reset()
         // 重置插值器
         filter.reset()
         ScrollPhase.shared.reset()
@@ -497,6 +523,8 @@ private extension ScrollPoster {
                 ScrollMonitorTrace.shared.recordFrame(y: shiftedValue.y, x: shiftedValue.x)
             }
             postFrame(shiftedValue)
+        } else if config.lineCompat && outputMagnitude > 0 {
+            postFrame(shiftedValue)
         }
 
         if let scheduled = momentumEndScheduledTime, momentumActive {
@@ -533,12 +561,18 @@ private extension ScrollPoster {
     }
 
     /// 主线程读取当前 (全局 / 例外应用) 配置存入快照。调用方须持有 stateLock。
-    func captureConfigSnapshotLocked() {
+    func captureConfigSnapshotLocked(lineCompat: Bool = false) {
         let simTrackpad: Bool
-        if let application = ScrollCore.shared.application, !application.inherit {
+        if lineCompat {
+            // 整行兼容模式下强制关闭模拟触控板
+            simTrackpad = false
+        } else if let application = ScrollCore.shared.application, !application.inherit {
             simTrackpad = application.scroll.smoothSimTrackpad
         } else {
             simTrackpad = Options.shared.scroll.smoothSimTrackpad
+        }
+        if config.lineCompat != lineCompat {
+            lineAccumulator.reset()
         }
         // Keep the sender stable even if device registration completes during a scroll.
         let sender = simTrackpad
@@ -548,7 +582,8 @@ private extension ScrollPoster {
             simTrackpadEnabled: simTrackpad,
             trackpadSender: sender,
             deadZone: Options.shared.scroll.deadZone,
-            normalizesTiming: clockSessionActive ? config.normalizesTiming : Options.shared.scrollNormalizeTiming
+            normalizesTiming: clockSessionActive ? config.normalizesTiming : Options.shared.scrollNormalizeTiming,
+            lineCompat: lineCompat
         )
     }
 
@@ -571,6 +606,9 @@ private extension ScrollPoster {
             dispatchContext.enqueueAdapterFrame(snapshot, sink: sink, y: v.y, x: v.x)
             ScrollPhase.shared.didDeliverFrame()
             return true
+        }
+        if config.lineCompat {
+            return postWholeLines(snapshot, v)
         }
         if let override = phaseOverride {
             snapshot.event.setDoubleValueField(.scrollWheelEventScrollPhase, value: override.scroll)
@@ -601,9 +639,32 @@ private extension ScrollPoster {
         return true
     }
 
+    func postWholeLines(_ snapshot: ScrollDispatchContext.PostingSnapshot, _ v: (y: Double, x: Double)) -> Bool {
+        let lines = lineAccumulator.consume(v)
+        guard lines.y != 0 || lines.x != 0 else {
+            ScrollPhase.shared.didDeliverFrame()
+            return false
+        }
+        let pointsPerLine = ScrollLineDeltaAccumulator.standardPointsPerLine
+        let event = snapshot.event
+        event.setDoubleValueField(.scrollWheelEventScrollPhase, value: 0.0)
+        event.setDoubleValueField(.scrollWheelEventMomentumPhase, value: 0.0)
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: lines.y)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: lines.x)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(lines.y))
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(lines.x))
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(lines.y) * pointsPerLine)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: Double(lines.x) * pointsPerLine)
+        ScrollUtils.shared.markSyntheticSmoothEvent(event)
+        dispatchContext.enqueue(snapshot, includesGestureCompanions: false)
+        ScrollPhase.shared.didDeliverFrame()
+        return true
+    }
+
     func postFrame(_ delta: (y: Double, x: Double)) {
         guard let snapshot = dispatchContext.preparePostingSnapshot() else { return }
-        if config.normalizesTiming, case .process = snapshot.route {
+        if !config.lineCompat, config.normalizesTiming, case .process = snapshot.route {
             post(snapshot, pointAccumulator.quantize(delta, for: snapshot.targetPID))
         } else {
             post(snapshot, delta)

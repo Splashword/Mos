@@ -48,11 +48,13 @@ final class ScrollLineCompatTests: XCTestCase {
         super.tearDown()
     }
 
-    func testMatches_knownStreamingClients() {
+    func testMatches_knownStreamingAndLineCompatClients() {
         XCTAssertTrue(CloudStreamingApplication.matches(bundleIdentifier: "com.boosteroid.macclient"))
         XCTAssertTrue(CloudStreamingApplication.matches(bundleIdentifier: "com.nvidia.gfnpc.mall"))
         XCTAssertTrue(CloudStreamingApplication.matches(bundleIdentifier: "com.blade.shadow-macos"))
         XCTAssertTrue(CloudStreamingApplication.matches(bundleIdentifier: "com.moonlight-stream.Moonlight"))
+        XCTAssertTrue(CloudStreamingApplication.matches(bundleIdentifier: "org.blenderfoundation.blender"))
+        XCTAssertTrue(CloudStreamingApplication.matches(bundleIdentifier: "tv.parsec.www"))
     }
 
     func testMatches_regularAppsAreUnaffected() {
@@ -63,62 +65,87 @@ final class ScrollLineCompatTests: XCTestCase {
         XCTAssertFalse(CloudStreamingApplication.matches(bundleIdentifier: "com.boosteroid.macclient.helper"))
     }
 
-    /// 一格滚轮被拆成很多小帧时, 投递的总行数应等于 lines * speed, 而不是帧数
-    func testAccumulator_manySmallFramesSumToWholeLines() {
+    func testSignedLines_respectsDirectionAndFallback() {
+        XCTAssertEqual(ScrollLineDeltaAccumulator.signedLines(forValue: 40.0, rawDelta: 1), 1.0)
+        XCTAssertEqual(ScrollLineDeltaAccumulator.signedLines(forValue: -40.0, rawDelta: -3), -3.0)
+        XCTAssertEqual(ScrollLineDeltaAccumulator.signedLines(forValue: -40.0, rawDelta: 2), -2.0)
+        XCTAssertEqual(ScrollLineDeltaAccumulator.signedLines(forValue: 15.0, rawDelta: 0), 1.0)
+        XCTAssertEqual(ScrollLineDeltaAccumulator.signedLines(forValue: 0.0, rawDelta: 1), 0.0)
+        XCTAssertEqual(ScrollLineDeltaAccumulator.signedLines(forValue: .nan, rawDelta: 1), 0.0)
+    }
+
+    /// 单格 speed=1.0 在指数插值 + deadZone 下只能走到 ~98%, 仍必须投递完整 1 行 (不能被吞格)
+    func testAccumulator_singleNotchAtSpeedOneNotDroppedByDeadZone() {
         var acc = ScrollLineDeltaAccumulator()
-        // 一格: 归一化像素 33.6, 原始 1 行; speed 2.7 -> 缓冲 90.72 像素 -> 2.7 行
-        acc.calibrate(pixels: 33.6, lines: 1)
-        let total = 33.6 * 2.7
+        let totalUnits = ScrollLineDeltaAccumulator.internalUnitsPerLine * 0.98
+        let frameCount = 40
+        var posted: Int64 = 0
+        for _ in 0..<frameCount {
+            let lines = acc.consume((y: totalUnits / Double(frameCount), x: 0.0))
+            XCTAssertEqual(lines.x, 0)
+            posted += lines.y
+        }
+        XCTAssertEqual(posted, 1, "单格即使在 98% 处因死区停止, 也必须发出 1 行")
+    }
+
+    /// speed=3.0 在 99.6% 处停止时应准确投递 3 行而非 2 行
+    func testAccumulator_threeLinesAtSpeedThreeNotTruncated() {
+        var acc = ScrollLineDeltaAccumulator()
+        let totalUnits = ScrollLineDeltaAccumulator.internalUnitsPerLine * 2.996
         let frameCount = 60
         var posted: Int64 = 0
         var postedEvents = 0
         for _ in 0..<frameCount {
-            let lines = acc.consume((y: total / Double(frameCount), x: 0.0))
-            XCTAssertEqual(lines.x, 0)
+            let lines = acc.consume((y: totalUnits / Double(frameCount), x: 0.0))
             if lines.y != 0 {
                 XCTAssertEqual(lines.y, 1, "每次只应投递整行, 不应一次跳多行")
                 postedEvents += 1
             }
             posted += lines.y
         }
-        XCTAssertEqual(posted, 2, "2.7 行应投递 2 整行, 余量保留")
-        XCTAssertEqual(postedEvents, 2, "60 帧只应产生 2 个事件, 而不是 60 个")
-        XCTAssertEqual(acc.remainder.y, 0.7, accuracy: 1e-9)
+        XCTAssertEqual(posted, 3)
+        XCTAssertEqual(postedEvents, 3, "60 帧只应产生 3 个事件, 而不是 60 个")
+    }
+
+    /// 连续 10 格 (每格 2.7 行) 总计应投递 27 行, 长期无累计误差
+    func testAccumulator_longRunNoCumulativeDrift() {
+        var acc = ScrollLineDeltaAccumulator()
+        let totalUnits = ScrollLineDeltaAccumulator.internalUnitsPerLine * 27.0
+        let frameCount = 270
+        var posted: Int64 = 0
+        for _ in 0..<frameCount {
+            posted += acc.consume((y: totalUnits / Double(frameCount), x: 0.0)).y
+        }
+        XCTAssertEqual(posted, 27)
     }
 
     func testAccumulator_negativeDirection() {
         var acc = ScrollLineDeltaAccumulator()
-        acc.calibrate(pixels: -10, lines: -1)
-        XCTAssertEqual(acc.pixelsPerLine, 10)
-        XCTAssertEqual(acc.consume((y: -25, x: 0)).y, -2)
+        let unit = ScrollLineDeltaAccumulator.internalUnitsPerLine
+        XCTAssertEqual(acc.consume((y: -2.0 * unit, x: 0)).y, -2)
         XCTAssertEqual(acc.remainder.y, -0.5, accuracy: 1e-9)
     }
 
-    /// 反向输入时丢弃旧方向余量, 不应先抵消再前进
-    func testAccumulator_directionChangeDropsStaleRemainder() {
+    /// 反向输入时丢弃旧方向余量 (即使旧余量恰好归零), 反向单格应立即生效
+    func testAccumulator_directionChangeDropsStaleRemainderIncludingZero() {
         var acc = ScrollLineDeltaAccumulator()
-        acc.calibrate(pixels: 10, lines: 1)
-        XCTAssertEqual(acc.consume((y: 9, x: 0)).y, 0)
-        XCTAssertEqual(acc.consume((y: -10, x: 0)).y, -1, "反向一整行应立即生效")
+        let unit = ScrollLineDeltaAccumulator.internalUnitsPerLine
+        // 0.5 行正好把 remainder 归零 (0.5 + 0.5 = 1.0 -> whole=1, rem=0.0)
+        XCTAssertEqual(acc.consume((y: 0.5 * unit, x: 0)).y, 1)
+        XCTAssertEqual(acc.remainder.y, 0.0, accuracy: 1e-9)
+        // 紧接着反向半行, 必须重新预置 -0.5 并立即触发 -1
+        XCTAssertEqual(acc.consume((y: -0.5 * unit, x: 0)).y, -1, "反向时即使旧余量为 0 也应立即触发")
     }
 
-    func testAccumulator_calibrateIgnoresInvalidInput() {
+    func testAccumulator_resetClearsRemainderAndDirection() {
         var acc = ScrollLineDeltaAccumulator()
-        acc.calibrate(pixels: 0, lines: 1)
-        acc.calibrate(pixels: .nan, lines: 1)
-        XCTAssertEqual(acc.pixelsPerLine, ScrollLineDeltaAccumulator.defaultPixelsPerLine)
-        // lines 为 0 (仅像素事件) 时按 1 行处理
-        acc.calibrate(pixels: 20, lines: 0)
-        XCTAssertEqual(acc.pixelsPerLine, 20)
-    }
-
-    func testAccumulator_resetClearsRemainder() {
-        var acc = ScrollLineDeltaAccumulator()
-        acc.calibrate(pixels: 10, lines: 1)
-        _ = acc.consume((y: 5, x: 7))
+        let unit = ScrollLineDeltaAccumulator.internalUnitsPerLine
+        _ = acc.consume((y: 0.25 * unit, x: 0.25 * unit))
         acc.reset()
         XCTAssertEqual(acc.remainder.y, 0)
         XCTAssertEqual(acc.remainder.x, 0)
+        // 重置后正向 0.5 行仍应重新预置并触发 1
+        XCTAssertEqual(acc.consume((y: 0.5 * unit, x: 0)).y, 1)
     }
 
     /// 整行模式必须强制关闭模拟触控板 (串流客户端不理解触控板阶段)

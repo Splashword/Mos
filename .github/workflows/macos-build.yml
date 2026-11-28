@@ -70,20 +70,47 @@ jobs:
             DEVELOPMENT_TEAM= \
             test | tee build/xcodebuild-test.log | grep -E "error:|Test Case .* failed|Executed [0-9]+ test|TEST (SUCCEEDED|FAILED)"
 
-      - name: Package app
+      - name: Build Release app (ad-hoc signed)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -scheme Profile \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            build | tee build/xcodebuild-release.log | grep -E "error:|warning: .*ScrollLineCompat|BUILD (SUCCEEDED|FAILED)" || true
+          test -d "build/DerivedData/Build/Products/Release/Mos.app"
+
+      - name: Package apps
         if: always()
         run: |
-          APP="build/DerivedData/Build/Products/Debug/Mos Debug.app"
-          if [ -d "$APP" ]; then
-            ditto -c -k --keepParent "$APP" "build/Mos-Debug-${GITHUB_SHA::7}.zip"
+          DEBUG_APP="build/DerivedData/Build/Products/Debug/Mos Debug.app"
+          if [ -d "$DEBUG_APP" ]; then
+            ditto -c -k --keepParent "$DEBUG_APP" "build/Mos-Debug-${GITHUB_SHA::7}.zip"
+          fi
+          RELEASE_APP="build/DerivedData/Build/Products/Release/Mos.app"
+          if [ -d "$RELEASE_APP" ]; then
+            ditto -c -k --keepParent "$RELEASE_APP" "build/Mos-Release-${GITHUB_SHA::7}.zip"
           fi
 
-      - name: Upload app
+      - name: Upload Debug app
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: Mos-Debug-${{ github.sha }}
           path: build/Mos-Debug-*.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Release app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mos-Release-${{ github.sha }}
+          path: build/Mos-Release-*.zip
           if-no-files-found: warn
           retention-days: 30
 

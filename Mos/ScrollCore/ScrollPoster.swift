@@ -78,30 +78,40 @@ extension ScrollPoster {
         defer { os_unfair_lock_unlock(&stateLock) }
         // 捕获本次手势的配置快照 (主线程读 Options/ScrollCore, CVDisplayLink 线程只读)
         captureConfigSnapshotLocked(lineCompat: lineCompat)
+        // 整行兼容模式使用固定的行->内部单位比例, 避免快慢滚轮交替时比例漂移导致漏格/暴冲
+        let effectiveY: Double
+        let effectiveX: Double
         if lineCompat {
-            // 以本次物理输入校准 像素->行 比例: 一格输出 lines * speed * amplification 行
-            if y != 0.0 {
-                lineAccumulator.calibrate(pixels: y, lines: event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
-            } else if x != 0.0 {
-                lineAccumulator.calibrate(pixels: x, lines: event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
-            }
+            let rawLinesY = ScrollLineDeltaAccumulator.signedLines(
+                forValue: y,
+                rawDelta: event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+            )
+            let rawLinesX = ScrollLineDeltaAccumulator.signedLines(
+                forValue: x,
+                rawDelta: event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
+            )
+            effectiveY = rawLinesY * ScrollLineDeltaAccumulator.internalUnitsPerLine
+            effectiveX = rawLinesX * ScrollLineDeltaAccumulator.internalUnitsPerLine
+        } else {
+            effectiveY = y
+            effectiveX = x
         }
         // 更新滚动配置
         self.duration = duration
         // 更新滚动数据
-        if y*delta.y > 0 {
-            buffer.y += y * speed * amplification
+        if effectiveY * delta.y > 0 {
+            buffer.y += effectiveY * speed * amplification
         } else {
-            buffer.y = y * speed * amplification
+            buffer.y = effectiveY * speed * amplification
             current.y = 0.0
         }
-        if x*delta.x > 0 {
-            buffer.x += x * speed * amplification
+        if effectiveX * delta.x > 0 {
+            buffer.x += effectiveX * speed * amplification
         } else {
-            buffer.x = x * speed * amplification
+            buffer.x = effectiveX * speed * amplification
             current.x = 0.0
         }
-        delta = (y: y, x: x)
+        delta = (y: effectiveY, x: effectiveX)
         let now = CFAbsoluteTimeGetCurrent()
         let interval = lastManualEventTime > 0.0 ? now - lastManualEventTime : nil
         let separatedByTime = interval == nil ? true : interval! >= manualSeparationThreshold
@@ -569,17 +579,17 @@ private extension ScrollPoster {
             ScrollPhase.shared.didDeliverFrame()
             return false
         }
-        let pixelsPerLine = lineAccumulator.pixelsPerLine
+        let pointsPerLine = ScrollLineDeltaAccumulator.standardPointsPerLine
         let event = snapshot.event
         event.setDoubleValueField(.scrollWheelEventScrollPhase, value: 0.0)
         event.setDoubleValueField(.scrollWheelEventMomentumPhase, value: 0.0)
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
         event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: lines.y)
         event.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: lines.x)
         event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(lines.y))
         event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: Double(lines.x))
-        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(lines.y) * pixelsPerLine)
-        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: Double(lines.x) * pixelsPerLine)
-        event.setDoubleValueField(.scrollWheelEventIsContinuous, value: 0.0)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: Double(lines.y) * pointsPerLine)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: Double(lines.x) * pointsPerLine)
         ScrollUtils.shared.markSyntheticSmoothEvent(event)
         dispatchContext.enqueue(snapshot)
         ScrollPhase.shared.didDeliverFrame()

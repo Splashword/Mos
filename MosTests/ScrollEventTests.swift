@@ -257,3 +257,138 @@ final class ScrollEventTests: XCTestCase {
         XCTAssertEqual(data.usableValue, 0.0)
     }
 }
+
+// MARK: - « Un cran, un pas » (ScrollNotchPassthrough)
+
+final class ScrollNotchPassthroughTests: XCTestCase {
+
+    private typealias Fields = (line: Int64, fixed: Double, point: Double)
+    private var savedSmooth = true
+    private var savedReverse = false
+    private var savedReverseVertical = false
+    private var savedAllowlist = false
+
+    override func setUp() {
+        super.setUp()
+        let options = Options.shared
+        savedSmooth = options.scroll.smooth
+        savedReverse = options.scroll.reverse
+        savedReverseVertical = options.scroll.reverseVertical
+        savedAllowlist = options.application.allowlist
+        options.scroll.smooth = true
+        options.scroll.reverse = false
+        options.application.allowlist = false
+        ScrollCore.shared.dashAmplification = 1.0
+        ScrollCore.shared.toggleScroll = false
+        ScrollCore.shared.blockSmooth = false
+        // Le programme de test se fait passer pour une application concernée
+        NotchScrollApplication.extraBundleIdentifierForTests = Bundle.main.bundleIdentifier
+    }
+
+    override func tearDown() {
+        NotchScrollApplication.extraBundleIdentifierForTests = nil
+        ScrollCore.shared.dashAmplification = 1.0
+        ScrollCore.shared.toggleScroll = false
+        ScrollCore.shared.blockSmooth = false
+        ScrollPoster.shared.reset()
+        let options = Options.shared
+        options.scroll.smooth = savedSmooth
+        options.scroll.reverse = savedReverse
+        options.scroll.reverseVertical = savedReverseVertical
+        options.application.allowlist = savedAllowlist
+        super.tearDown()
+    }
+
+    private func makeWheel(line: Int64, fixed: Double, point: Double) throws -> CGEvent {
+        let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: 1, wheel2: 0, wheel3: 0))
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: line)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: fixed)
+        event.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: point)
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(ProcessInfo.processInfo.processIdentifier))
+        return event
+    }
+
+    private func vertical(_ event: CGEvent) -> Fields {
+        (event.getIntegerValueField(.scrollWheelEventDeltaAxis1),
+         event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
+         event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1))
+    }
+
+    private func horizontal(_ event: CGEvent) -> Fields {
+        (event.getIntegerValueField(.scrollWheelEventDeltaAxis2),
+         event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+         event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2))
+    }
+
+    private func assertFields(_ fields: Fields, lines: Int64, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(fields.line, lines, file: file, line: line)
+        XCTAssertEqual(fields.fixed, Double(lines), accuracy: 0.001, file: file, line: line)
+        XCTAssertEqual(fields.point, Double(lines) * 10.0, accuracy: 0.001, file: file, line: line)
+    }
+
+    func testMatches_onlyListedApplications() {
+        for id in ["com.boosteroid.macclient", "org.blenderfoundation.blender", "tv.parsec.www",
+                   "com.riotgames.LeagueofLegends.GameClient", "com.nvidia.gfnpc.mall",
+                   "com.blade.shadow-macos", "com.moonlight-stream.Moonlight"] {
+            XCTAssertTrue(NotchScrollApplication.matches(bundleIdentifier: id), id)
+        }
+        for id in [nil, "", "com.apple.Safari", "com.google.Chrome", "com.hnc.Discord", "com.riotgames.leagueoflegends"] {
+            XCTAssertFalse(NotchScrollApplication.matches(bundleIdentifier: id), id ?? "nil")
+        }
+    }
+
+    func testLinesPerNotch_neverDropsANotch() {
+        let expected: [(Double, Int64)] = [(0.3, 1), (0.5, 1), (1.0, 1), (1.4, 1), (2.7, 3), (5.0, 5), (.nan, 1), (.infinity, 1)]
+        for (multiplier, lines) in expected {
+            XCTAssertEqual(ScrollNotchPassthrough.linesPerNotch(multiplier: multiplier), lines, "\(multiplier)")
+        }
+    }
+
+    func testHandleScroll_slowAndFastNotchesAreBothOneImmediateLine() throws {
+        // Un cran lent (0,1 ligne) et un cran accéléré par macOS (7,3 lignes) donnent le même pas
+        for event in [try makeWheel(line: 1, fixed: 0.1, point: 1), try makeWheel(line: 7, fixed: 7.3, point: 73)] {
+            // nil voudrait dire : avalé par le lissage, donc envoyé plus tard
+            let output = try XCTUnwrap(ScrollCore.shared.handleScroll(event, route: .standard)).takeUnretainedValue()
+            assertFields(vertical(output), lines: 1)
+            assertFields(horizontal(output), lines: 0)
+            XCTAssertEqual(output.getIntegerValueField(.scrollWheelEventIsContinuous), 0)
+        }
+    }
+
+    func testHandleScroll_everyReversalGoesTheRightWay() throws {
+        // Le défaut de l'ancien mode : cran inverse perdu, ou parti dans l'ancien sens
+        let directions: [Int64] = [5, 5, 5, -1, 1, -3, -3, 1]
+        for direction in directions {
+            let event = try makeWheel(line: direction, fixed: Double(direction), point: Double(direction * 10))
+            let output = try XCTUnwrap(ScrollCore.shared.handleScroll(event, route: .standard)).takeUnretainedValue()
+            assertFields(vertical(output), lines: direction > 0 ? 1 : -1)
+        }
+    }
+
+    func testHandleScroll_keepsReverseSetting() throws {
+        Options.shared.scroll.reverse = true
+        Options.shared.scroll.reverseVertical = true
+        let event = try makeWheel(line: 1, fixed: 0.1, point: 1)
+        let output = try XCTUnwrap(ScrollCore.shared.handleScroll(event, route: .standard)).takeUnretainedValue()
+        assertFields(vertical(output), lines: -1)
+    }
+
+    func testHandleScroll_keepsDashAndToggleKeys() throws {
+        ScrollCore.shared.dashAmplification = 5.0
+        ScrollCore.shared.toggleScroll = true
+        let event = try makeWheel(line: -1, fixed: -0.1, point: -1)
+        let output = try XCTUnwrap(ScrollCore.shared.handleScroll(event, route: .standard)).takeUnretainedValue()
+        assertFields(vertical(output), lines: 0)
+        assertFields(horizontal(output), lines: -5)
+    }
+
+    func testHandleScroll_smoothingOffLeavesEventUntouched() throws {
+        Options.shared.scroll.smooth = false
+        let event = try makeWheel(line: 7, fixed: 7.5, point: 73)
+        let output = try XCTUnwrap(ScrollCore.shared.handleScroll(event, route: .standard)).takeUnretainedValue()
+        let fields = vertical(output)
+        XCTAssertEqual(fields.line, 7)
+        XCTAssertEqual(fields.fixed, 7.5, accuracy: 0.001)
+        XCTAssertEqual(fields.point, 73, accuracy: 0.001)
+    }
+}

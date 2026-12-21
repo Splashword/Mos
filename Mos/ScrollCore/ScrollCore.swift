@@ -178,6 +178,22 @@ class ScrollCore: ScrollActionPort {
             shouldSmoothHorizontal = false
         }
 
+        // Jeux, Blender, streaming : un cran = un pas immédiat, sans lissage (voir ScrollNotchPassthrough)
+        if case .standard = route, shouldSmoothVertical || shouldSmoothHorizontal,
+           NotchScrollApplication.matches(bundleIdentifier: targetRunningApplication?.bundleIdentifier) {
+            // La vitesse globale est réglée pour les pages web : seule une vitesse propre à l'application compte
+            let hasOwnSpeed = ScrollCore.shared.application?.inherit == false
+            let multiplier = (hasOwnSpeed ? speed : 1.0) * ScrollCore.shared.dashAmplification
+            ScrollNotchPassthrough.rewrite(
+                scrollEvent,
+                vertical: shouldSmoothVertical,
+                horizontal: shouldSmoothHorizontal,
+                lines: ScrollNotchPassthrough.linesPerNotch(multiplier: multiplier),
+                shiftToHorizontal: willShiftVerticalToHorizontal
+            )
+            return Unmanaged.passUnretained(event)
+        }
+
         var smoothedY = 0.0
         var smoothedX = 0.0
 
